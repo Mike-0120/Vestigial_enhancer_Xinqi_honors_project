@@ -1,0 +1,386 @@
+---
+title: "LAML_methylation"
+output: html_document
+date: "2025-08-07"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(tidyverse)
+library(data.table)
+library(tools)
+library(edgeR)
+library(limma)
+library(GenomicRanges)
+library(rtracklayer)
+library(dplyr)
+library(matrixStats)
+library(ggplot2)
+library(depmixS4)
+library(standR)
+library(SummarizedExperiment)
+library(minfi)
+library(IlluminaHumanMethylation450kanno.ilmn12.hg19)
+library(ExperimentHub)
+library(VennDiagram)
+library(GenomicFeatures)
+library(org.Hs.eg.db)
+library(TxDb.Hsapiens.UCSC.hg38.knownGene)
+library(GenomeInfoDb)
+```
+
+#import methylation data from GDC
+```{r}
+dir_rowdata<-"~/vestigial_enhancer_project/LAML_data"
+f_sample_sheet<-"~/Downloads/gdc_sample_sheet.2025-08-28.tsv"
+out_file_tumor<-"/Users/xinqi_peng/LAML_project/data/TARGET-AML.beta_matrix_tumor.tsv.gz"
+out_file_normal<-"/Users/xinqi_peng/LAML_project/data/TARGET-AML.beta_matrix_normal.tsv.gz"
+sample_sheet<-fread(f_sample_sheet)
+sample_sheet<-setnames(sample_sheet,sub("\\s+$", "", names(sample_sheet)))
+sample_sheet_meth<-sample_sheet[`Data Type` == "Methylation Beta Value", .(UUID = `File ID`, SampleID = `Sample ID`, TissueType = `Tissue Type`, ProjectID = `Project ID`, TumorDescriptor = `Tumor Descriptor`, SpecimenType = `Specimen Type`)]
+find_beta_path<-function(uuid){
+  d<-file.path(dir_rowdata, uuid)
+  f<-list.files(d, pattern="methylation_array\\.sesame\\.level3betas(\\.txt)?$", 
+                  full.names=TRUE)
+  if (length(f)) f[1] else NA_character_
+}
+sample_sheet_meth[, beta_path:= vapply(UUID, find_beta_path, character(1))]
+sample_sheet_meth<-sample_sheet_meth[!is.na(beta_path)]
+read_one<-function(fp,sid){
+  dt<-fread(fp)
+  probe_col<-intersect(c("probe","Probe","Probe_ID","Composite Element REF","TargetID","cgid","cg_id"), names(dt))[1]
+  beta_col<-intersect(c("beta","Beta","Beta_Value","beta_value","value"), names(dt))[1]
+  if (is.na(probe_col) && ncol(dt)==2) {
+    setnames(dt, names(dt), c("probe","beta"))} else {
+    stopifnot(!is.na(probe_col), !is.na(beta_col))
+    setnames(dt, c(probe_col,beta_col), c("probe","beta"))
+    dt<-dt[, .(probe, beta)]}
+  dt[, probe:=as.character(probe)]
+  dt[, beta:=as.numeric(beta)]
+  dt<-dt[!is.na(probe) & !is.na(beta)]
+  if (anyDuplicated(dt$probe)) {dt<-dt[,.(beta = mean(beta, na.rm=TRUE)) ,by=probe]}
+  setnames(dt, "beta", sid)
+}
+lst<-mapply(read_one, fp=sample_sheet_meth$beta_path, sid=sample_sheet_meth$UUID, SIMPLIFY=FALSE)
+wide<-Reduce(function(x,y) merge(x,y,by="probe",all=TRUE), lst)
+setcolorder(wide, c("probe", setdiff(names(wide),"probe")))
+uuid_meth_tumor<-sample_sheet_meth[TissueType == "Tumor", UUID]
+uuid_meth_normal<-sample_sheet_meth[TissueType =="Normal", UUID]
+meth_tumor<-wide[,c("probe", uuid_meth_tumor), with=FALSE]
+meth_normal<-wide[,c("probe", uuid_meth_normal), with=FALSE]
+fwrite(meth_tumor, out_file_tumor, sep="\t")
+fwrite(meth_normal, out_file_normal, sep="\t")
+```
+
+# read the methylation data 
+```{r}
+f_LAML_meth_tumor<-"/Users/xinqi_peng/LAML_project/data/TARGET-AML.beta_matrix_tumor.tsv.gz"
+f_LAML_meth_normal<-"/Users/xinqi_peng/LAML_project/data/TARGET-AML.beta_matrix_normal.tsv.gz"
+LAML_meth_tumor<-fread(f_LAML_meth_tumor)
+LAML_meth_normal<-fread(f_LAML_meth_normal)
+```
+
+# transform the data type
+```{r}
+mat_tumor<-as.matrix(LAML_meth_tumor[,-1, with= FALSE])
+mat_normal<-as.matrix(LAML_meth_normal[,-1, with = FALSE])
+rownames(mat_tumor)<-LAML_meth_tumor$probe
+rownames(mat_normal)<-LAML_meth_normal$probe
+id_tumor<-colnames(mat_tumor)
+id_normal<-colnames(mat_normal)
+coltumor<-sample_sheet_meth[UUID %in% id_tumor]
+colnormal<-sample_sheet_meth[UUID %in% id_normal]
+coltumor<-coltumor[match(id_tumor, coltumor$UUID),drop = FALSE]
+colnormal<-colnormal[match(id_normal, colnormal$UUID),drop = FALSE]
+rownames(coltumor)<-coltumor$UUID
+rownames(colnormal)<-colnormal$UUID
+LAML_meth_tumor<-SummarizedExperiment(assays = list(beta=mat_tumor), rowData = data.frame(probe=LAML_meth_tumor$probe), colData = coltumor)
+LAML_meth_normal<-SummarizedExperiment(assays = list(beta=mat_normal), rowData = data.frame(probe=LAML_meth_normal$probe), colData = colnormal)
+```
+
+#data quailty control
+```{r}
+beta_tumor<-assay(LAML_meth_tumor,"beta")
+beta_normal<-assay(LAML_meth_normal, "beta")
+row_na_rate_tumor<-rowMeans(is.na(beta_tumor))
+row_na_rate_normal<-rowMeans(is.na(beta_normal))
+keep_tumor<-row_na_rate_tumor<0.2
+keep_normal<-row_na_rate_normal<0.2
+beta_tumor<-beta_tumor[keep_tumor, ,drop=FALSE]
+beta_normal<-beta_normal[keep_normal, ,drop=FALSE]
+LAML_meth_tumor<-LAML_meth_tumor[keep_tumor, ]
+LAML_meth_normal<-LAML_meth_normal[keep_normal, ]
+```
+
+#check the data distribution
+```{r}
+sample_1<-assay(LAML_meth_tumor, "beta")[,3]
+sample_2<-assay(LAML_meth_normal, "beta")[,3]
+ggplot(data.frame(beta = sample_1), mapping = aes(x = beta))+
+  geom_histogram(bins = 100, fill = "blue", alpha = 0.5)+
+  coord_cartesian(xlim = c(0,1))+
+  theme_bw()+
+  labs(title = "Methylation level distribution of sample_1", 
+       x = "beta value",  y = "density")
+ggplot(data.frame(beta = sample_2), mapping = aes(x = beta))+
+  geom_histogram(bins = 100, fill = "blue", alpha = 0.5)+
+  coord_cartesian(xlim = c(0,1))+
+  theme_bw()+
+  labs(title = "Methylation level distribution of sample_2", 
+       x = "beta value",  y = "density")
+```
+
+#probe annotation
+```{r}
+ann<-getAnnotation(IlluminaHumanMethylation450kanno.ilmn12.hg19)
+man_df<-as.data.table(as.data.frame(ann), keep.rownames = "probe_id")[, .(probe_id,
+      chr=as.character(chr),
+      pos=as.integer(pos),
+      relation=if ("Relation_to_Island" %in% names(ann))
+        as.character(Relation_to_Island) else NA_character_)
+]
+anno_df<-man_df[probe_id %in% rownames(beta_tumor)]
+probe_gr19<-GRanges(
+  seqnames=ifelse(startsWith(anno_df$chr, "chr"), anno_df$chr, paste0("chr", anno_df$chr)),
+  ranges=IRanges(start = anno_df$pos, width = 1),
+  probe_id=anno_df$probe_id
+)
+ah<-AnnotationHub()
+x<-query(ah, c("chain", "hg19", "hg38"))
+x[grepl("hg19ToHg38", x$title), ]
+chain<-ah[[names(x[grepl("hg19ToHg38", x$title), ])[1]]]
+lo<-liftOver(probe_gr19, chain)
+keep1<-elementNROWS(lo) == 1
+message("Probes before: ", length(lo), 
+        "; uniquely mapped: ", sum(keep1), 
+        "; dropped: ", sum(!keep1))
+probe_gr38<-unlist(lo[keep1])
+anno_df38<-data.table(
+  probe_id=mcols(probe_gr38)$probe_id,
+  chr=as.character(seqnames(probe_gr38)),
+  pos=start(probe_gr38),
+  relation=anno_df[match(mcols(probe_gr38)$probe_id, anno_df$probe_id), relation]
+)
+anno_df<-anno_df38
+```
+
+#identify unmethylated site
+```{r}
+hmm<-function(M,beta){
+  if (sum(is.finite(M))<50) {
+    labs<-ifelse(b < 0.2, "UMS", ifelse(b > 0.6, "FMS", "MMS"))
+    return(labs)
+  }
+  initialF<-beta>0.9
+  initialU<-beta<0.1
+  initialM<-!(initialF | initialU)
+  if (sum(initialF) < 3 || sum(initialU) < 3) {
+    qL<-stats::quantile(y, 0.05, na.rm = TRUE)
+    qH<-stats::quantile(y, 0.95, na.rm = TRUE)
+    initialU<-y<= qL
+    initialF<-y>= qH
+    initialM<-!(initialF | initialU)
+  }
+  meF<-mean(M[initialF], na.rm=TRUE)
+  sdF<-sd(M[initialF], na.rm = TRUE)
+  meU<-mean(M[initialU], na.rm = TRUE)
+  sdU<-sd(M[initialU], na.rm = TRUE)
+  meM<-mean(M[initialM], na.rm = TRUE)
+  sdM<-sd(M[initialM], na.rm = TRUE)
+  fixsd<-function(x) if (!is.finite(x) || x == 0) 1e-3 else x
+  sdF<-fixsd(sdF)
+  sdU<-fixsd(sdU)
+  sdM<-fixsd(sdM)
+  df<-data.frame(M = as.numeric(M))
+  mod<-depmix(response = M~1, nstates = 3, 
+              family = gaussian(), ntimes = length(M))
+  mod<-setpars(mod, c(1/3,1/3,1/3, 0.95,0.025,0.025, 0.025,0.95,0.025, 
+                      0.025,0.025,0.95, meF,sdF, meU,sdU, meM,sdM))
+  fm<-tryCatch(
+    fit(mod, verbose = FALSE),
+    error=function(e) NULL,
+    warning=function(w) NULL
+  )
+  if (is.null(fm)) {
+    labs<-ifelse(b < 0.2, "UMS", ifelse(b > 0.6, "FMS", "MMS"))
+    return(labs)
+  }
+  st<-posterior(fm)$state
+  m<-tapply(df$M, st, mean)
+  m<-order(m)
+  labs<-character(3)
+  labs[m]<-c("UMS", "MMS", "FMS")
+  state_name<-labs[st]
+}
+run_hmm<-function(beta_value, ann_df) {
+  all_result<-lapply(colnames(beta_value), function(sid){x<-beta_value[, sid]
+  dt<-data.table(probe_id=rownames(beta_value), beta = x)
+  dt<-merge(dt, anno_df, by = "probe_id")
+  dt<-dt[!is.na(beta) & chr %in% paste0("chr", 1:22)]
+  setorder(dt, chr, pos)
+  y<-pmin(pmax(dt$beta, 1e-6), 1-(1e-6))
+  dt[, hmm_state := tryCatch(
+       hmm(M, beta),
+       error = function(e) rep(NA_character_, .N),
+       warning = function(w) rep(NA_character_, .N)
+     ),
+   by = chr]
+  dt[is.na(hmm_state),
+       hmm_state:= fifelse(beta<=0.2, "UMS",
+                     fifelse(beta>=0.6, "FMS", "MMS"))]
+  dt<-dt[,sample_id:=sid]})
+  rbindlist(all_result)}
+all_dt_tumor<-run_hmm(beta_tumor,anno_df)
+all_dt_normal<-run_hmm(beta_normal,anno_df)
+```
+
+#plot HMM state
+```{r}
+plot_hmm<-function(dt, title = "") {
+  ggplot(dt, aes(x = beta, color = hmm_state, 
+                           group = interaction(sample_id, hmm_state))) +
+  geom_density(alpha=0.3, adjust=1.5) +
+  scale_color_manual(values=c("UMS"="#1f78b4","MMS"="#ff7f00","FMS"="#e31a1c"))+
+    theme_minimal(base_size = 14)+
+  labs(x = "DNA methylation level",
+       y = "Density",
+       color = "state")}
+plot_hmm(all_dt_tumor, "Tumor")
+plot_hmm(all_dt_normal, "Normal")
+```
+
+#write the hmm state into summarizedexperiment
+```{r}
+add_states<-function(se, dt, out_assay_states="hmm_state") {
+  rn<-rownames(se)
+  cn<-colnames(se)
+  dt_1<-as.data.table(dt)[probe_id %in% rn & sample_id %in% cn,
+                           .(probe_id, sample_id, hmm_state)]
+  mat_state<-matrix(nrow = length(rn), ncol = length(cn),
+                      dimnames = list(rn, cn))
+  ir<-match(dt_1$probe_id, rn)
+  ic<-match(dt_1$sample_id, cn)
+  mat_state[cbind(ir, ic)]<-dt_1$hmm_state
+  assays(se)[[out_assay_states]]<-mat_state
+  se
+}
+LAML_meth_tumor<-add_states(LAML_meth_tumor,  all_dt_tumor)
+LAML_meth_normal<-add_states(LAML_meth_normal, all_dt_normal)
+```
+
+#Merge the continus methylation state region
+```{r}
+merge_region<-function(se, sample_id, anno_df, state=c("UMS", "MMS", "FMS"), gap_island=300L, gap_outside=11300L){
+  state<-toupper(match.arg(state))
+  hmm_mat<-assays(se)[["hmm_state"]]
+  st<-toupper(hmm_mat[, sample_id])
+  dt<-data.table(probe_id = rownames(hmm_mat), hmm_state = st)[hmm_state == state]
+  dt<-merge(dt, anno_df, by="probe_id")
+  dt<-dt[!is.na(chr) & !is.na(pos)]
+  dt<-setorder(dt, chr, pos)
+  dt<-dt[, in_island:=relation=="Island"]
+  dt[, gap := pos - data.table::shift(pos), by = .(chr)]
+  dt[, thr := ifelse(in_island, gap_island, gap_outside)]
+  dt[, same_state := (hmm_state == data.table::shift(hmm_state)), by = .(chr)]
+  dt[, same_region := (same_state & gap <= thr)]
+  dt[is.na(same_region), same_region := FALSE]
+  dt[, new_block:=!same_region]
+  dt[, block:=cumsum(new_block)+0L]
+  reg<-dt[, .(start=min(pos),
+              end=max(pos), 
+              n_probes=.N),
+          by=.(chr, block)]
+  reg<-reg[, ':='(sample_id=sample_id, state=state)]
+  makeGRangesFromDataFrame(reg, 
+                          keep.extra.columns = TRUE, 
+                          seqnames.field  = "chr", 
+                          start.field = "start",
+                          end.field = "end")
+}
+gr_tumor_region<-lapply(colnames(LAML_meth_tumor), function(sid){merge_region(LAML_meth_tumor, sid, anno_df, "UMS")})
+gr_normal_region<-lapply(colnames(LAML_meth_normal), function(sid){merge_region(LAML_meth_normal, sid, anno_df, "UMS")})
+```
+
+#overlapping the unmethylation probe region
+```{r}
+tumor_all<-do.call(c, gr_tumor_region)
+normal_all<-do.call(c, gr_normal_region)
+probes_t<-reduce(tumor_all, ignore.strand=TRUE)
+probes_n<-reduce(normal_all, ignore.strand=TRUE)
+overlap_probes<-intersect(probes_t, probes_n, ignore.strand=TRUE)
+```
+
+#plot venndiagram
+```{r}
+grid.newpage()
+venn.plot<-draw.pairwise.venn(
+  area1 = length(unique(probes_t)),
+  area2 = length(unique(probes_n)),
+  cross.area = length(intersect(unique(probes_t), unique(probes_n))),
+  category = c("Tumor", "Normal"),
+  scaled = TRUE,
+  cex = 0.7
+)
+grid.draw(venn.plot)
+```
+
+#annotate the unmethylation enhancer region 
+```{r}
+gr<-overlap_probes
+gr<-reduce(gr, ignore.strand=TRUE)
+txdb<-TxDb.Hsapiens.UCSC.hg38.knownGene
+genes_gr<-unlist(genes(txdb, single.strand.genes.only = FALSE))
+tx<-transcripts(txdb)
+tx<-keepStandardChromosomes(tx, pruning.mode = "coarse")
+seqlevelsStyle(tx)<-"UCSC"
+tss<-promoters(tx, upstream = 0, downstream = 1)
+tss<-reduce(tss)
+prom_up<-1000L
+prom_down<-200L
+promoter_gr<-promoters(tx, upstream = prom_up, downstream = prom_down)
+exon_gr<-exons(txdb)
+intron_li<-intronsByTranscript(txdb, use.names = TRUE)
+intron_gr<-unlist(intron_li, use.names = FALSE)
+cls<-rep(NA_character_, length(gr))
+ov_prom<-overlapsAny(gr, promoter_gr, ignore.strand = TRUE)
+cls[ov_prom]<-"promoter"
+sel<-is.na(cls)
+ov_exon<-overlapsAny(gr[sel], exon_gr)
+cls[sel][ov_exon]<-"exonic"
+sel<-is.na(cls)
+ov_intron<-overlapsAny(gr[sel], intron_gr)
+cls[sel][ov_intron]<-"intronic_enhancer_candidate"
+sel<-is.na(cls)
+genic_region<-reduce(c(genes_gr, promoter_gr), ignore.strand = TRUE)
+ov_gene<-overlapsAny(gr[sel], genic_region, ignore.strand = TRUE)
+cls[sel][!ov_gene]<-"intergenic_enhancer_candidate"
+nn_gene<-nearest(gr, genes_gr, ignore.strand = TRUE)
+nearest_gene_entrez<-names(genes_gr)[nn_gene]
+nn_tss<-nearest(gr, tss, ignore.strand = TRUE)
+dist_to_tss<-rep(NA_integer_, length(gr))
+dist_to_tss[!is.na(nn_tss)]<-distance(gr[!is.na(nn_tss)], tss[nn_tss[!is.na(nn_tss)]])
+nearest_gene_symbol<-suppressMessages(mapIds(org.Hs.eg.db, keys = nearest_gene_entrez, 
+                                             keytype = "ENTREZID",
+                                             column = "SYMBOL", 
+                                             multiVals = "first"))
+annot_df<-data.frame(
+  chr = as.character(seqnames(gr)),
+  start = start(gr),
+  end = end(gr),
+  region_class = cls,
+  nearest_gene_entrez = nearest_gene_entrez,
+  nearest_gene_symbol = nearest_gene_symbol,
+  dist_to_tss_bp = dist_to_tss,
+  stringsAsFactors = FALSE
+)
+enhancer_df<-subset(annot_df, region_class %in% c("intronic_enhancer_candidate", "intergenic_enhancer_candidate"))
+saveRDS(enhancer_df, file = "~/LAML_project/output/hypomethylation_enhancer_region")
+```
+
+```{r}
+
+```
+
